@@ -1,6 +1,7 @@
 import numpy as np
 import dolfinx
 from dolfinx import fem, mesh
+from dolfinx.fem.petsc import LinearProblem  
 from mpi4py import MPI
 import ufl
 import pyvista as pv
@@ -9,7 +10,7 @@ def solve_fenics(params):
     """Решает задачу и возвращает PyVista UnstructuredGrid."""
     # 1. Сетка и пространство
     msh = mesh.create_unit_square(MPI.COMM_WORLD, 64, 64)
-    V = fem.FunctionSpace(msh, ("Lagrange", 1))
+    V = fem.functionspace(msh, ("Lagrange", 1))
     
     # 2. Параметры
     k = fem.Constant(msh, params['k'])
@@ -46,7 +47,7 @@ def solve_fenics(params):
             L += fem.Constant(msh, h * u_inf) * v * ds
 
     # 5. Решение
-    problem = fem.petsc.LinearProblem(a, L, bcs=bcs)
+    problem = LinearProblem(a, L, bcs=bcs, petsc_options_prefix="Решение")
     uh = problem.solve()
     
     # 6. Конвертация в PyVista
@@ -54,7 +55,8 @@ def solve_fenics(params):
 
 def _fenics_to_pyvista(msh, u):
     """Утилита для перевода данных FEniCSx в формат PyVista."""
-    coords = np.hstack([msh.geometry.x, np.zeros((msh.geometry.x.shape[0], 1))])
+    # Берём только первые 3 столбца (x, y, z) и отбрасываем лишние
+    coords = msh.geometry.x[:, :3].copy()
     cells = msh.topology.connectivity(2, 0).array.reshape(-1, 3)
     cells_pv = np.hstack([np.full((len(cells), 1), 3), cells]).flatten()
     
