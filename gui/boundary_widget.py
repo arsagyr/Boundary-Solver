@@ -21,7 +21,6 @@ class BoundaryWidget(QGroupBox):
         layout.addWidget(self.label_h)
         layout.addWidget(self.h_spin)
         
-        # Прячем h по умолчанию
         self.h_spin.setVisible(False)
         self.label_h.setVisible(False)
         self.type_combo.currentTextChanged.connect(self.update_ui)
