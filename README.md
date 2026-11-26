@@ -17,6 +17,6 @@
 Требуется Python 3.10+ и Conda (рекомендуется для FEniCSx).
 
 ```bash
-conda create -n fenics-mvc python=3.11
-conda activate fenics-mvc
+conda create -n fenics-env python=3.11
+conda activate fenicsx-env
 conda install -c conda-forge fenics-dolfinx pyvista pyvistaqt pyside6
