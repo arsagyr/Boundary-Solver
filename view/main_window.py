@@ -1,17 +1,18 @@
 from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, 
                                QPushButton, QDoubleSpinBox, QLabel, QGroupBox, 
                                QComboBox, QFileDialog, QLineEdit, QRadioButton, 
-                               QButtonGroup, QCheckBox)
+                               QButtonGroup, QCheckBox, QSlider, QMessageBox, QSpinBox)
 from PySide6.QtGui import QAction
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Signal, Qt, QTimer
+import numpy as np
 from pyvistaqt import QtInteractor
 from view.boundary_dialog import BoundaryDialog
 import sys
-
+ 
 class MainWindow(QMainWindow):
     solve_requested = Signal()
     save_requested = Signal()
-
+ 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("FEniCSx MVC Solver")
@@ -131,17 +132,77 @@ class MainWindow(QMainWindow):
         bc_group.setLayout(bc_layout)
         left_panel.addWidget(bc_group)
             
-        # --- 5. Кнопки ---
+        # --- 5. Блок сохранения ---
+        save_group = QGroupBox("Сохранение")
+        save_layout = QHBoxLayout()
+        
+        self.btn_save = QPushButton("Сохранить")
+        self.btn_save.clicked.connect(self.save_requested.emit)
+        self.btn_save.setEnabled(False)
+        
+        self.save_format_combo = QComboBox()
+        self.save_format_combo.addItems(["VTU (PyVista)", "XDMF (ParaView)"])
+        
+        save_layout.addWidget(self.btn_save)
+        save_layout.addWidget(self.save_format_combo)
+        save_group.setLayout(save_layout)
+        left_panel.addWidget(save_group)
+        
+        # --- 6. Блок визуализации ---
+        vis_group = QGroupBox("Визуализация")
+        vis_layout = QVBoxLayout()
+        
+        # Чекбокс для показа/скрытия сетки
+        self.show_edges_check = QCheckBox("Показывать сетку")
+        self.show_edges_check.setChecked(True)  # По умолчанию включено
+        self.show_edges_check.toggled.connect(self.on_visual_settings_changed)
+        vis_layout.addWidget(self.show_edges_check)
+        
+        self.label_line_width = QLabel("Толщина линий: 0.1")
+        self.line_width_slider = QSlider(Qt.Horizontal)
+        self.line_width_slider.setRange(0, 50) 
+        self.line_width_slider.setValue(1)  # 0.1
+        self.line_width_slider.valueChanged.connect(self.update_line_width_label)
+        
+        vis_layout.addWidget(self.label_line_width)
+        vis_layout.addWidget(self.line_width_slider)
+        vis_group.setLayout(vis_layout)
+        left_panel.addWidget(vis_group)
+        
+        # --- 6b. Блок анимации (виден только для нестационарных решений) ---
+        self.anim_times = None
+        self.anim_data = None
+        self.anim_clim = None
+        self.display_mesh = None
+        self.anim_timer = QTimer(self)
+        self.anim_timer.timeout.connect(self._advance_frame)
+ 
+        self.anim_group = QGroupBox("Анимация по времени")
+        anim_layout = QVBoxLayout()
+        self.btn_play = QPushButton("▶ Воспроизвести")
+        self.btn_play.clicked.connect(self.toggle_play)
+        self.frame_slider = QSlider(Qt.Horizontal)
+        self.frame_slider.valueChanged.connect(self._show_frame)
+        self.label_time = QLabel("t = 0")
+        self.fps_spin = QSpinBox()
+        self.fps_spin.setRange(1, 60)
+        self.fps_spin.setValue(15)
+        self.fps_spin.setSuffix(" кадров/с")
+        self.fps_spin.valueChanged.connect(self._on_fps_changed)
+        anim_layout.addWidget(self.btn_play)
+        anim_layout.addWidget(self.frame_slider)
+        anim_layout.addWidget(self.label_time)
+        anim_layout.addWidget(self.fps_spin)
+        self.anim_group.setLayout(anim_layout)
+        self.anim_group.setVisible(False)
+        left_panel.addWidget(self.anim_group)
+ 
+        # --- 7. Кнопка Решить ---
         self.btn_solve = QPushButton("Решить")
         self.btn_solve.clicked.connect(self.solve_requested.emit)
         left_panel.addWidget(self.btn_solve)
         
-        self.btn_save = QPushButton("Сохранить результат")
-        self.btn_save.clicked.connect(self.save_requested.emit)
-        self.btn_save.setEnabled(False)
-        left_panel.addWidget(self.btn_save)
-        
-        # --- 6. 3D View ---
+        # --- 8. 3D View ---
         self.viewer = QtInteractor(central)
         main_layout.addLayout(left_panel, stretch=1)
         main_layout.addWidget(self.viewer, stretch=3)
@@ -150,30 +211,66 @@ class MainWindow(QMainWindow):
         self.create_menu()
         self.update_mesh_ui()
         self.update_bc_status()
-
+ 
+    def on_visual_settings_changed(self):
+        """Вызывается при изменении настроек визуализации (чекбокс сетки)."""
+        if hasattr(self, 'last_display_grid') and self.last_display_grid is not None:
+            self.display_grid(self.last_display_grid)
+ 
+    def update_line_width_label(self, value):
+        """Обновляет текст рядом со слайдером и перерисовывает сцену."""
+        width = value * 0.1
+        self.label_line_width.setText(f"Толщина линий: {width:.1f}")
+        if hasattr(self, 'last_display_grid') and self.last_display_grid is not None:
+            self.display_grid(self.last_display_grid)
+ 
+    def display_grid(self, grid):
+        self.last_display_grid = grid
+        self.viewer.clear()
+        self.display_mesh = None
+        if grid.n_points > 0:
+            width = self.line_width_slider.value() * 0.1
+            show_edges = self.show_edges_check.isChecked()
+            # Копия: анимация меняет скаляры, а исходная (финальная) сетка нужна для сохранения
+            self.display_mesh = grid.copy(deep=True)
+            self.viewer.add_mesh(self.display_mesh, scalars="u", cmap="viridis",
+                                 show_edges=show_edges, line_width=width,
+                                 clim=self.anim_clim)
+        if self.anim_data is not None:
+            self._show_frame(self.frame_slider.value(), render=False)
+        self.viewer.reset_camera()
+        self.viewer.render()
+ 
+        self.btn_save.setEnabled(True)
+        self.btn_solve.setEnabled(True)
+        self.btn_solve.setText("Решить")
+ 
+ 
     def open_bc_dialog(self):
-        dialog = BoundaryDialog(self, self.current_bcs)
+        # Теги редактируются только для сетки из файла
+        dialog = BoundaryDialog(self, self.current_bcs,
+                                tags_editable=self.radio_file.isChecked())
         if dialog.exec():
             self.current_bcs = dialog.get_bcs()
             self.update_bc_status()
-
+ 
     def update_bc_status(self):
         types = [bc['type'].capitalize() for bc in self.current_bcs.values()]
         self.lbl_bc_status.setText(f"Текущие: {', '.join(types)}")
-
+ 
     def update_mesh_ui(self):
         is_file_mode = self.radio_file.isChecked()
         self.mesh_path_input.setVisible(is_file_mode)
         self.btn_browse.setVisible(is_file_mode)
         if not is_file_mode:
             self.mesh_path_input.clear()
-
+ 
     def browse_mesh_file(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Выберите .msh файл", "", "Gmsh Files (*.msh)")
         if file_path:
             self.radio_file.setChecked(True)
             self.mesh_path_input.setText(file_path)
-
+ 
     def update_ui_dim(self, index):
         is_1d = (index == 1)
         if is_1d:
@@ -181,12 +278,12 @@ class MainWindow(QMainWindow):
             self.method_combo.setEnabled(False)
         else:
             self.method_combo.setEnabled(True)
-
+ 
     def update_eq_ui(self, index):
         is_reaction = (index == 1)
         self.r_input.setVisible(is_reaction)
         self.label_r.setVisible(is_reaction)
-
+ 
     def update_transient_ui(self, checked):
         self.label_c.setVisible(checked)
         self.c_input.setVisible(checked)
@@ -201,29 +298,77 @@ class MainWindow(QMainWindow):
             self.method_combo.setEnabled(False)
         else:
             self.method_combo.setEnabled(True)
-
+ 
+    # ---------------- Анимация ----------------
+    def set_animation(self, times, data):
+        """Принимает кадры решения (times: (n,), data: (n, число_точек)) или None."""
+        self.anim_timer.stop()
+        self.btn_play.setText("▶ Воспроизвести")
+        if times is None or len(times) < 2:
+            self.anim_times = self.anim_data = self.anim_clim = None
+            self.anim_group.setVisible(False)
+            return
+ 
+        self.anim_times = np.asarray(times)
+        self.anim_data = np.asarray(data)
+        lo, hi = float(self.anim_data.min()), float(self.anim_data.max())
+        if hi - lo < 1e-12:
+            hi = lo + 1e-12
+        self.anim_clim = [lo, hi]   # единая цветовая шкала на все кадры
+ 
+        last = len(self.anim_times) - 1
+        self.frame_slider.blockSignals(True)
+        self.frame_slider.setRange(0, last)
+        self.frame_slider.setValue(last)
+        self.frame_slider.blockSignals(False)
+        self.label_time.setText(f"t = {self.anim_times[last]:.4g}")
+        self.anim_group.setVisible(True)
+ 
+    def _show_frame(self, i, render=True):
+        if self.anim_data is None or self.display_mesh is None:
+            return
+        i = int(max(0, min(i, len(self.anim_times) - 1)))
+        self.display_mesh.point_data["u"][:] = self.anim_data[i]
+        self.display_mesh.Modified()
+        self.label_time.setText(f"t = {self.anim_times[i]:.4g}")
+        if render:
+            self.viewer.render()
+ 
+    def toggle_play(self):
+        if self.anim_timer.isActive():
+            self.anim_timer.stop()
+            self.btn_play.setText("▶ Воспроизвести")
+            return
+        if self.frame_slider.value() >= self.frame_slider.maximum():
+            self.frame_slider.setValue(0)
+        self.anim_timer.start(int(1000 / self.fps_spin.value()))
+        self.btn_play.setText("⏸ Пауза")
+ 
+    def _advance_frame(self):
+        i = self.frame_slider.value() + 1
+        if i > self.frame_slider.maximum():
+            self.anim_timer.stop()
+            self.btn_play.setText("▶ Воспроизвести")
+            return
+        self.frame_slider.setValue(i)   # вызовет _show_frame
+ 
+    def _on_fps_changed(self, fps):
+        if self.anim_timer.isActive():
+            self.anim_timer.setInterval(int(1000 / fps))
+ 
     def set_solving_state(self):
+        self.anim_timer.stop()
+        self.btn_play.setText("▶ Воспроизвести")
         self.btn_solve.setEnabled(False)
         self.btn_solve.setText("Решаю...")
         self.btn_save.setEnabled(False)
-
-    def display_grid(self, grid):
-        self.viewer.clear()
-        if grid.n_points > 0:
-            self.viewer.add_mesh(grid, scalars="u", cmap="viridis", show_edges=True, line_width=0.1)
-        self.viewer.reset_camera()
-        self.viewer.render()
-        
-        self.btn_save.setEnabled(True)
-        self.btn_solve.setEnabled(True)
-        self.btn_solve.setText("Решить")
-
+ 
     def show_error(self, message):
         print(f"Ошибка решателя: {message}")
         self.btn_solve.setEnabled(True)
         self.btn_solve.setText("Решить")
-
-    # --- Меню и пресеты ---
+        QMessageBox.critical(self, "Ошибка", str(message))
+ 
     def create_menu(self):
         menubar = self.menuBar()
         file_menu = menubar.addMenu("Файл")
@@ -240,92 +385,3 @@ class MainWindow(QMainWindow):
         exit_action = QAction("Выход", self)
         exit_action.triggered.connect(self.close)
         file_menu.addAction(exit_action)
-
-        preset_menu = menubar.addMenu("Пресеты задач")
-        
-        p1 = QAction("1.2: 2D Диффузия (Квадрат)", self)
-        p1.triggered.connect(self.preset_lab_1_2)
-        preset_menu.addAction(p1)
-        
-        p2 = QAction("6: Диффузия-реакция", self)
-        p2.triggered.connect(self.preset_lab_6)
-        preset_menu.addAction(p2)
-        
-        p3 = QAction("7: Диффузия с Робином", self)
-        p3.triggered.connect(self.preset_lab_7)
-        preset_menu.addAction(p3)
-        
-        preset_menu.addSeparator()
-        p4 = QAction("1D: Задача 1 (u=1 слева, u=0 справа)", self)
-        p4.triggered.connect(self.preset_1d_task1)
-        preset_menu.addAction(p4)
-        
-        p5 = QAction("1D: Задача 2 (u=5 слева, Нейман справа)", self)
-        p5.triggered.connect(self.preset_1d_task2)
-        preset_menu.addAction(p5)
-
-    def reset_ui_to_defaults(self):
-        self.radio_standard.setChecked(True)
-        self.dim_combo.setCurrentIndex(0)
-        self.method_combo.setCurrentIndex(0)
-        self.eq_type_combo.setCurrentIndex(0)
-        self.k_input.setValue(1.0)
-        self.f_input.setValue(1.0)
-        self.r_input.setValue(0.0)
-        self.transient_check.setChecked(False)
-        
-        self.current_bcs = {
-            'left': {'type': 'dirichlet', 'value': 0.0, 'h': 1.0, 'tag': 1},
-            'right': {'type': 'dirichlet', 'value': 0.0, 'h': 1.0, 'tag': 2},
-            'top': {'type': 'dirichlet', 'value': 0.0, 'h': 1.0, 'tag': 3},
-            'bottom': {'type': 'dirichlet', 'value': 0.0, 'h': 1.0, 'tag': 4}
-        }
-        self.update_bc_status()
-
-    def preset_lab_1_2(self):
-        self.reset_ui_to_defaults()
-        self.f_input.setValue(10.0)
-        for name in self.current_bcs:
-            self.current_bcs[name]['value'] = 0.7
-        self.update_bc_status()
-
-    def preset_lab_6(self):
-        self.reset_ui_to_defaults()
-        self.eq_type_combo.setCurrentIndex(1)
-        self.f_input.setValue(1.0)
-        self.r_input.setValue(0.1)
-        self.current_bcs['left']['value'] = 0.0
-        self.current_bcs['top']['value'] = 0.0
-        self.current_bcs['bottom']['value'] = 0.0
-        self.current_bcs['right']['type'] = 'neumann'
-        self.current_bcs['right']['value'] = 0.0
-        self.update_bc_status()
-
-    def preset_lab_7(self):
-        self.reset_ui_to_defaults()
-        self.k_input.setValue(0.3)
-        self.f_input.setValue(1.0)
-        self.current_bcs['left']['value'] = 0.0
-        self.current_bcs['right']['type'] = 'robin'
-        self.current_bcs['right']['value'] = 1.0
-        self.current_bcs['right']['h'] = 1.0
-        self.current_bcs['top']['type'] = 'neumann'
-        self.current_bcs['bottom']['type'] = 'neumann'
-        self.update_bc_status()
-
-    def preset_1d_task1(self):
-        self.reset_ui_to_defaults()
-        self.dim_combo.setCurrentIndex(1)
-        self.f_input.setValue(6.0)
-        self.current_bcs['left']['value'] = 1.0
-        self.current_bcs['right']['value'] = 0.0
-        self.update_bc_status()
-
-    def preset_1d_task2(self):
-        self.reset_ui_to_defaults()
-        self.dim_combo.setCurrentIndex(1)
-        self.f_input.setValue(3.0)
-        self.current_bcs['left']['value'] = 5.0
-        self.current_bcs['right']['type'] = 'neumann'
-        self.current_bcs['right']['value'] = 0.0
-        self.update_bc_status()

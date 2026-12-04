@@ -3,50 +3,80 @@ from dolfinx import fem, default_scalar_type
 from dolfinx.fem.petsc import LinearProblem
 import ufl
 
+from model.mesh_utils import dg0_to_p1
+
+PETSC_OPTS = {"ksp_type": "preonly", "pc_type": "lu"}
+
+
 def solve_dg(msh, params, facet_tags, k, f):
     """
-    Решает задачу разрывным методом Галеркина (DG0) с IPDG-формулировкой.
-    Использует Nitsche для граничных условий Дирихле.
-        """
-    V = fem.functionspace(msh, ("DG", 0))  # Кусочно-постоянные функции
+    DG0: двухточечная схема потока (TPFA), эквивалентная методу конечных объёмов.
 
-    # 2. Определение пробной и тестовой функций
+    Для кусочно-постоянных функций градиент в ячейке равен нулю, поэтому вместо
+    IPDG используется поток через грань k*(u_K - u_L)/d, где d — расстояние
+    между центроидами соседних ячеек (для треугольников d = 2(V+ + V-)/(3A)).
+
+    Конвенции (совпадают с CG):
+      dirichlet:  u = value
+      neumann:    k du/dn = value
+      robin:     -k du/dn = h (u - value)
+
+    Схема точна, когда отрезок между центроидами ортогонален грани;
+    на неортогональных сетках возможна потеря согласованности.
+    Рассчитана на треугольные сетки.
+    """
+    if facet_tags is None:
+        raise ValueError("solve_dg: нужны facet_tags (теги граней).")
+
+    dim = params.dim
+    tdim = msh.topology.dim
+    fdim = tdim - 1
+    msh.topology.create_connectivity(fdim, tdim)
+
+    V = fem.functionspace(msh, ("DG", 0))
     u = ufl.TrialFunction(V)
     v = ufl.TestFunction(V)
 
-    # 3. Параметры для DG-формулировки
-    n = ufl.FacetNormal(msh)
-    h = ufl.CellDiameter(msh)
-    alpha = 10.0  # Параметр штрафа (penalty parameter)
+    vol = ufl.CellVolume(msh)
+    area = ufl.FacetArea(msh)
+    d_int = 2.0 * (vol('+') + vol('-')) / (3.0 * area('+'))  # между центроидами
+    d_bnd = 2.0 * vol / (3.0 * area)                          # центроид -> грань
 
-    # 4. Скачок и среднее на внутренних гранях
-    # Для DG0 градиент внутри ячейки равен нулю, но скачок функции отличен от нуля
-    def jump(w):
-        return w('+') - w('-')
+    ds = ufl.Measure("ds", domain=msh, subdomain_data=facet_tags)
 
-    # 5. Вариационная формулировка для DG0 (метод внутреннего штрафа)
-    # Для DG0 объемный интеграл от градиента равен нулю, поэтому остаются только поверхностные слагаемые
-    a = (
-        alpha / h('+') * ufl.inner(jump(u), jump(v)) * ufl.dS
-    )
-    # Для DG0 на границе Дирихле (например, u=0 на всей границе)
-    # Граничные условия накладываются слабо через поверхностные интегралы
-    a += alpha / h * ufl.inner(u, v) * ufl.ds
-
-    # 6. Правая часть (источник f)
-    x = ufl.SpatialCoordinate(msh)
-    f = fem.Constant(msh, default_scalar_type(1.0))
+    # Внутренние грани
+    a = (k / d_int) * (u('+') - u('-')) * (v('+') - v('-')) * ufl.dS
+    # Источник
     L = f * v * ufl.dx
 
-    # 7. Решение
-    problem = LinearProblem(a, L, bcs=[], petsc_options_prefix="dg")
+    # Граничные условия
+    for name, bc in params.bcs.items():
+        if dim == 1 and name in ('top', 'bottom'):
+            continue
+
+        if bc.type == 'dirichlet':
+            g = fem.Constant(msh, default_scalar_type(bc.value))
+            a += (k / d_bnd) * u * v * ds(bc.tag)
+            L += (k / d_bnd) * g * v * ds(bc.tag)
+
+        elif bc.type == 'neumann':
+            q_val = fem.Constant(msh, default_scalar_type(bc.value))
+            L += q_val * v * ds(bc.tag)
+
+        elif bc.type == 'robin':
+            h = fem.Constant(msh, default_scalar_type(bc.h))
+            g = fem.Constant(msh, default_scalar_type(bc.value))
+            # Последовательное соединение сопротивлений: полуячейка + конвекция
+            h_eff = 1.0 / (d_bnd / k + 1.0 / h)
+            a += h_eff * u * v * ds(bc.tag)
+            L += h_eff * g * v * ds(bc.tag)
+
+    problem = LinearProblem(a, L, bcs=[],
+                            petsc_options=PETSC_OPTS,
+                            petsc_options_prefix="dg_")
     uh = problem.solve()
-    
-    # --- ИНТЕРПОЛЯЦИЯ ДЛЯ ВИЗУАЛИЗАЦИИ ---
-    # Создаем непрерывное пространство CG1 на той же сетке
-    V_vis = fem.functionspace(msh, ("Lagrange", 1))
-    u_vis = fem.Function(V_vis)
-    # Интерполируем DG0 решение в CG1
-    u_vis.interpolate(uh)
-    
-    return u_vis  # Возвращаем интерполированную функцию
+
+    # DG0 -> P1 для визуализации (усреднение по площади соседних ячеек)
+    u_vis = dg0_to_p1(msh, uh)
+
+    return u_vis, uh, msh

@@ -1,82 +1,100 @@
 import numpy as np
-from dolfinx import fem
+from dolfinx import fem, default_scalar_type
 from dolfinx.fem.petsc import LinearProblem
 import ufl
-
-def solve_cg(msh, params, facet_tags, k, f):
+ 
+PETSC_OPTS = {"ksp_type": "preonly", "pc_type": "lu"}
+ 
+ 
+def solve_cg(msh, params, facet_tags, k, f, frames=None):
     """
-    Решает задачу классическим методом конечных элементов (CG1).
-    Поддерживает стационарный и нестационарный режимы.
+    Классический метод конечных элементов (CG1), стационарный и нестационарный режимы.
+ 
+    Конвенции граничных условий:
+      dirichlet:  u = value
+      neumann:    k du/dn = value
+      robin:     -k du/dn = h (u - value)
+    Все условия привязываются к граням по bc.tag через facet_tags.
     """
+    if facet_tags is None:
+        raise ValueError("solve_cg: нужны facet_tags (теги граней).")
+ 
     dim = params.dim
+    tdim = msh.topology.dim
+    fdim = tdim - 1
+    msh.topology.create_connectivity(fdim, tdim)
+ 
     V = fem.functionspace(msh, ("Lagrange", 1))
     u = ufl.TrialFunction(V)
     v = ufl.TestFunction(V)
-    
+ 
     # Базовая форма (диффузия)
     a = k * ufl.dot(ufl.grad(u), ufl.grad(v)) * ufl.dx
     L = f * v * ufl.dx
-    
-    # Добавление реакции
+ 
+    # Реакция
     if params.equation_type == 'reaction':
-        r = fem.Constant(msh, params.r)
+        r = fem.Constant(msh, default_scalar_type(params.r))
         a += r * u * v * ufl.dx
-        
+ 
     bcs = []
     ds = ufl.Measure("ds", domain=msh, subdomain_data=facet_tags)
-    
-    # Граничные условия
+ 
     for name, bc in params.bcs.items():
-        if name in ['top', 'bottom'] and dim == 1:
+        # В 1D (тонкий прямоугольник) верх и низ — естественно изолированы
+        if dim == 1 and name in ('top', 'bottom'):
             continue
-        
+ 
         if bc.type == 'dirichlet':
-            if facet_tags is not None:
-                dofs = fem.locate_dofs_topological(V, msh.topology.dim - 1, facet_tags.find(bc.tag))
-            else:
-                def boundary(x, name=name):
-                    if name == 'left': return np.isclose(x[0], 0)
-                    if name == 'right': return np.isclose(x[0], 1)
-                    if name == 'bottom': return np.isclose(x[1], 0)
-                    if name == 'top': return np.isclose(x[1], 0.05) if dim == 1 else np.isclose(x[1], 1)
-                    return np.zeros(x.shape[1], dtype=bool)
-                dofs = fem.locate_dofs_geometrical(V, boundary)
-            bcs.append(fem.dirichletbc(fem.Constant(msh, bc.value), dofs, V))
-            
+            facets = facet_tags.find(bc.tag)
+            dofs = fem.locate_dofs_topological(V, fdim, facets)
+            bcs.append(fem.dirichletbc(default_scalar_type(bc.value), dofs, V))
+ 
         elif bc.type == 'neumann':
-            q_val = fem.Constant(msh, bc.value)
-            if facet_tags is not None:
-                L += q_val * v * ds(bc.tag)
-            else:
-                L += q_val * v * ds
+            q_val = fem.Constant(msh, default_scalar_type(bc.value))
+            L += q_val * v * ds(bc.tag)
+ 
         elif bc.type == 'robin':
-            h_val = fem.Constant(msh, bc.h)
-            g_val = fem.Constant(msh, bc.value)
-            if facet_tags is not None:
-                a += h_val * u * v * ds(bc.tag)
-                L += h_val * g_val * v * ds(bc.tag)
-            else:
-                a += h_val * u * v * ds
-                L += h_val * g_val * v * ds
-
-    # --- НЕСТАЦИОНАРНАЯ ЗАДАЧА ---
+            h_val = fem.Constant(msh, default_scalar_type(bc.h))
+            g_val = fem.Constant(msh, default_scalar_type(bc.value))
+            a += h_val * u * v * ds(bc.tag)
+            L += h_val * g_val * v * ds(bc.tag)
+ 
+    # --- НЕСТАЦИОНАРНАЯ ЗАДАЧА (неявный Эйлер) ---
     if params.is_transient:
         M = params.c * u * v * ufl.dx
         u_n = fem.Function(V)
-        u_n.interpolate(lambda x: np.zeros(x.shape[1])) 
-        
+        u_n.x.array[:] = 0.0
+ 
         lhs = M + params.dt * a
         rhs = ufl.action(M, u_n) + params.dt * L
-        
-        num_steps = int(params.T / params.dt)
-        for step in range(num_steps):
-            problem = LinearProblem(lhs, rhs, bcs=bcs, petsc_options_prefix=f"transient_{step}")
+ 
+        # Задача создаётся один раз: матрица остаётся той же,
+        # правая часть пересобирается при каждом solve() из актуального u_n.
+        problem = LinearProblem(lhs, rhs, bcs=bcs,
+                                petsc_options=PETSC_OPTS,
+                                petsc_options_prefix="transient_")
+ 
+        num_steps = max(1, int(round(params.T / params.dt)))
+ 
+        # Кадры для анимации: не более ~100, всегда включая t=0 и последний шаг
+        stride = max(1, num_steps // 100)
+        if frames is not None:
+            frames.append((0.0, u_n.x.array.real.copy()))
+ 
+        for step in range(1, num_steps + 1):
             uh = problem.solve()
             u_n.x.array[:] = uh.x.array
-            
-        return u_n
-        
+            u_n.x.scatter_forward()
+            if frames is not None and (step % stride == 0 or step == num_steps):
+                frames.append((step * params.dt, u_n.x.array.real.copy()))
+ 
+        return u_n, u_n, msh
+ 
     # --- СТАЦИОНАРНАЯ ЗАДАЧА ---
-    else:
-        problem = LinearProblem(a, L, bcs=bcs, petsc_options_prefix="static")
-        return problem.solve()
+    problem = LinearProblem(a, L, bcs=bcs,
+                            petsc_options=PETSC_OPTS,
+                            petsc_options_prefix="static_")
+    uh = problem.solve()
+    return uh, uh, msh
+ 
