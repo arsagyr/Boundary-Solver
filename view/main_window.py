@@ -1,7 +1,9 @@
-from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, 
-                               QPushButton, QDoubleSpinBox, QLabel, QGroupBox, 
-                               QComboBox, QFileDialog, QLineEdit, QRadioButton, 
-                               QButtonGroup, QCheckBox, QSlider, QMessageBox, QSpinBox)
+from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
+                               QPushButton, QDoubleSpinBox, QLabel, QGroupBox,
+                               QComboBox, QFileDialog, QLineEdit, QRadioButton,
+                               QButtonGroup, QCheckBox, QSlider, QMessageBox,
+                               QSpinBox, QScrollArea)
+
 from PySide6.QtGui import QAction
 from PySide6.QtCore import Signal, Qt, QTimer
 import numpy as np
@@ -28,6 +30,9 @@ class MainWindow(QMainWindow):
         central = QWidget()
         main_layout = QHBoxLayout(central)
         left_panel = QVBoxLayout()
+        # Внутренний контейнер для левой панели — чтобы завернуть в скролл
+        left_container = QWidget()
+        left_container.setLayout(left_panel)
         
         # --- 1. Блок источника сетки ---
         mesh_group = QGroupBox("Источник сетки")
@@ -204,7 +209,20 @@ class MainWindow(QMainWindow):
         
         # --- 8. 3D View ---
         self.viewer = QtInteractor(central)
-        main_layout.addLayout(left_panel, stretch=1)
+
+        # Левая панель в прокручиваемой области, чтобы при большом числе
+        # блоков (анимация, сохранение, визуализация...) всё влезало
+        # на экран при небольших разрешениях.
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setWidget(left_container)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_scroll.setFrameShape(QScrollArea.NoFrame)
+        # Ширина: не даём панели «схлопнуться» и не даём растянуться
+        left_scroll.setMinimumWidth(320)
+        left_scroll.setMaximumWidth(420)
+
+        main_layout.addWidget(left_scroll, stretch=1)
         main_layout.addWidget(self.viewer, stretch=3)
         self.setCentralWidget(central)
         
