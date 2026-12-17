@@ -48,3 +48,25 @@ def dg0_to_p1(msh, u_dg):
     u1.x.array[:] = num / den
     return u1
  
+def build_k_function(msh, cell_tags, k_by_subdomain, k_default=1.0):
+    """
+    DG0-функция k(x): k_default на всей области,
+    значение из k_by_subdomain[tag] на ячейках с этим cell_tag.
+    """
+    from dolfinx import fem, default_scalar_type
+    Vk = fem.functionspace(msh, ("DG", 0))
+    k_func = fem.Function(Vk)
+    k_func.x.array[:] = float(k_default)
+
+    if cell_tags is not None and k_by_subdomain:
+        tdim = msh.topology.dim
+        # В DG0 один DOF на ячейку; берём локальные индексы ячеек
+        for tag, val in k_by_subdomain.items():
+            cells = cell_tags.find(tag).astype(np.int32)
+            if len(cells) == 0:
+                continue
+            # locate_dofs_topological для DG0 возвращает индексы DOF,
+            # совпадающие с индексами ячеек (1:1), но надёжнее — через функцию:
+            dofs = fem.locate_dofs_topological(Vk, tdim, cells)
+            k_func.x.array[dofs] = float(val)
+    return k_func

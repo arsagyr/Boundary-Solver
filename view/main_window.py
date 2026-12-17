@@ -2,7 +2,8 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
                                QPushButton, QDoubleSpinBox, QLabel, QGroupBox,
                                QComboBox, QFileDialog, QLineEdit, QRadioButton,
                                QButtonGroup, QCheckBox, QSlider, QMessageBox,
-                               QSpinBox, QScrollArea)
+                               QSpinBox, QScrollArea,
+                               QTableWidget, QTableWidgetItem, QHeaderView)
 
 from PySide6.QtGui import QAction
 from PySide6.QtCore import Signal, Qt, QTimer
@@ -124,6 +125,33 @@ class MainWindow(QMainWindow):
         eq_group.setLayout(eq_layout)
         left_panel.addWidget(eq_group)
         
+        # --- 3b. Блок подобластей (кусочный k) ---
+        self.subdomain_group = QGroupBox("Подобласти (k)")
+        sub_layout = QVBoxLayout()
+
+        self.subdomain_table = QTableWidget(0, 2)
+        self.subdomain_table.setHorizontalHeaderLabels(["Тег", "k"])
+        self.subdomain_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.subdomain_table.setMaximumHeight(120)
+        sub_layout.addWidget(self.subdomain_table)
+
+        sub_btns = QHBoxLayout()
+        self.btn_add_sub = QPushButton("+")
+        self.btn_del_sub = QPushButton("−")
+        self.btn_add_sub.clicked.connect(self._add_subdomain_row)
+        self.btn_del_sub.clicked.connect(self._del_subdomain_row)
+        sub_btns.addWidget(self.btn_add_sub)
+        sub_btns.addWidget(self.btn_del_sub)
+        sub_layout.addLayout(sub_btns)
+
+        self.lbl_sub_hint = QLabel("Пусто → используется k выше для всей области")
+        self.lbl_sub_hint.setStyleSheet("color: gray; font-size: 10px;")
+        self.lbl_sub_hint.setWordWrap(True)
+        sub_layout.addWidget(self.lbl_sub_hint)
+
+        self.subdomain_group.setLayout(sub_layout)
+        left_panel.addWidget(self.subdomain_group)
+
         # --- 4. Блок граничных условий ---
         bc_group = QGroupBox("Граничные условия")
         bc_layout = QVBoxLayout()
@@ -276,6 +304,43 @@ class MainWindow(QMainWindow):
         types = [bc['type'].capitalize() for bc in self.current_bcs.values()]
         self.lbl_bc_status.setText(f"Текущие: {', '.join(types)}")
  
+    def _add_subdomain_row(self, tag=None, k_val=None):
+        r = self.subdomain_table.rowCount()
+        self.subdomain_table.insertRow(r)
+        self.subdomain_table.setItem(r, 0, QTableWidgetItem("" if tag is None else str(tag)))
+        self.subdomain_table.setItem(r, 1, QTableWidgetItem("1.0" if k_val is None else str(k_val)))
+
+    def _del_subdomain_row(self):
+        r = self.subdomain_table.currentRow()
+        if r >= 0:
+            self.subdomain_table.removeRow(r)
+
+    def get_subdomains(self):
+        """Возвращает dict[int, float] из таблицы. Пустой dict — если таблица пуста."""
+        out = {}
+        for r in range(self.subdomain_table.rowCount()):
+            t_item = self.subdomain_table.item(r, 0)
+            v_item = self.subdomain_table.item(r, 1)
+            if t_item is None or v_item is None:
+                continue
+            tag_s = t_item.text().strip()
+            val_s = v_item.text().strip()
+            if not tag_s or not val_s:
+                continue
+            try:
+                out[int(tag_s)] = float(val_s)
+            except ValueError:
+                raise ValueError(
+                    f"Подобласти, строка {r + 1}: тег/значение не число "
+                    f"({tag_s!r}, {val_s!r})"
+                )
+        return out
+
+    def clear_subdomains(self):
+        self.subdomain_table.setRowCount(0)
+
+
+ 
     def update_mesh_ui(self):
         is_file_mode = self.radio_file.isChecked()
         self.mesh_path_input.setVisible(is_file_mode)
@@ -284,10 +349,49 @@ class MainWindow(QMainWindow):
             self.mesh_path_input.clear()
  
     def browse_mesh_file(self):
-        file_path, _ = QFileDialog.getOpenFileName(self, "Выберите .msh файл", "", "Gmsh Files (*.msh)")
-        if file_path:
-            self.radio_file.setChecked(True)
-            self.mesh_path_input.setText(file_path)
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите .msh файл", "", "Gmsh Files (*.msh)"
+        )
+        if not file_path:
+            return
+        self.radio_file.setChecked(True)
+        self.mesh_path_input.setText(file_path)
+        self._load_subdomain_tags_from_msh(file_path)
+
+    def _load_subdomain_tags_from_msh(self, path):
+        """Читает cell_tags/facet_tags из .msh и заполняет таблицу подобластей."""
+        try:
+            from dolfinx.io import gmsh as gmshio
+            from mpi4py import MPI
+            import numpy as np
+            mesh_data = gmshio.read_from_msh(path, MPI.COMM_WORLD, rank=0, gdim=2)
+        except Exception as e:
+            # Не блокируем работу: файл может быть битым или без физических групп
+            self.lbl_sub_hint.setText(
+                f"Не удалось прочитать теги из .msh: {e}. "
+                "Введите теги подобластей вручную."
+            )
+            return
+
+        cell_tags = getattr(mesh_data, "cell_tags", None)
+        facet_tags = getattr(mesh_data, "facet_tags", None)
+
+        if cell_tags is not None:
+            tags = sorted(np.unique(cell_tags.values).tolist())
+            self.subdomain_table.setRowCount(0)
+            for t in tags:
+                self._add_subdomain_row(tag=t, k_val=self.k_input.value())
+            self.lbl_sub_hint.setText(
+                f"Найдены теги подобластей: {tags}. "
+                "Задайте k для каждой."
+            )
+
+        if facet_tags is not None:
+            ftags = sorted(np.unique(facet_tags.values).tolist())
+            self.statusBar().showMessage(
+                f"Теги границ в файле: {ftags}. "
+                "Проверьте соответствие в диалоге граничных условий."
+            )
  
     def update_ui_dim(self, index):
         is_1d = (index == 1)

@@ -61,15 +61,27 @@ def solve_mixed(msh, params, facet_tags, k, f):
     (r, v) = ufl.TestFunctions(W)
  
     # 2. Параметры
-    kinv = fem.Constant(msh, default_scalar_type(1.0 / params.k))
+    # --- Было:
+    # kinv = fem.Constant(msh, default_scalar_type(1.0 / params.k))
+    # --- Стало:
+    # k передаётся уже как Function (DG0) из solver.py либо строится здесь
+    if isinstance(k, (int, float)):
+        # обратная совместимость: скаляр
+        k_func = fem.Constant(msh, default_scalar_type(k))
+    else:
+        k_func = k  # fem.Function в DG0
+
+    kinv = 1.0 / k_func
     f_val = fem.Constant(msh, default_scalar_type(params.f))
     n = ufl.FacetNormal(msh)
- 
+
     # 3. Базовая форма
     a = ufl.inner(kinv * q, r) * ufl.dx \
         + ufl.div(r) * u * ufl.dx \
         + ufl.div(q) * v * ufl.dx
     L = - f_val * v * ufl.dx
+ 
+
  
     # Связность нужна до locate_dofs_topological
     msh.topology.create_connectivity(fdim, tdim)
