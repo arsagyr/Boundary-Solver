@@ -1,92 +1,106 @@
 import numpy as np
 from mpi4py import MPI
-from dolfinx import fem, mesh
-from dolfinx.fem.petsc import LinearProblem
-import ufl
-from basix.ufl import element, mixed_element
+from dolfinx import fem, mesh, plot, default_scalar_type
 import pyvista as pv
+
 from model.problem import ProblemParams
+from model.mesh_utils import BOUNDARY_TAGS, make_facet_tags, build_k_function
+from model.methods.cg_method import solve_cg
+from model.methods.dg_method import solve_dg
+from model.methods.mixed_method import solve_mixed
+
 
 def solve_fenics(params: ProblemParams):
     dim = params.dim
     method = params.method
-    
-    # 1. Сетка
-    if dim == 1:
-        msh = mesh.create_unit_interval(MPI.COMM_WORLD, 64)
+
+    # 1. Загрузка или генерация сетки
+    facet_tags = None
+    cell_tags = None
+    if params.mesh_file:
+        from dolfinx.io import gmsh as gmshio
+        mesh_data = gmshio.read_from_msh(params.mesh_file, MPI.COMM_WORLD, rank=0, gdim=dim)
+        msh = mesh_data.mesh
+        facet_tags = mesh_data.facet_tags
+        cell_tags = mesh_data.cell_tags          # NEW
     else:
-        msh = mesh.create_unit_square(MPI.COMM_WORLD, 32, 32)
-        
-    cell_type = msh.basix_cell()
-    k = fem.Constant(msh, params.k)
-    f = fem.Constant(msh, params.f)
-    
-    # 2. Метод
-    if method == 'mixed' and dim == 2:
-        rt = element("RT", cell_type, 1)
-        dg = element("DG", cell_type, 0)
-        mixed_el = mixed_element([rt, dg])
-        V = fem.functionspace(msh, mixed_el)
-        
-        (q, u) = ufl.TrialFunctions(V)
-        (v, w) = ufl.TestFunctions(V)
-        
-        a = (1.0/k) * ufl.inner(q, v) * ufl.dx - u * ufl.div(v) * ufl.dx + ufl.div(q) * w * ufl.dx
-        L = f * w * ufl.dx
-        bcs = []
-    else:
-        V = fem.functionspace(msh, ("Lagrange", 1))
-        u = ufl.TrialFunction(V)
-        v = ufl.TestFunction(V)
-        
-        a = k * ufl.dot(ufl.grad(u), ufl.grad(v)) * ufl.dx
-        L = f * v * ufl.dx
-        bcs = []
-        ds = ufl.Measure("ds", domain=msh)
-        
+        if dim == 1:
+            top_y = 0.05
+            msh = mesh.create_rectangle(
+                MPI.COMM_WORLD,
+                [np.array([0.0, 0.0]), np.array([1.0, top_y])],
+                [64, 1]
+            )
+        else:
+            top_y = 1.0
+            msh = mesh.create_unit_square(MPI.COMM_WORLD, 32, 32)
+
+        facet_tags = make_facet_tags(msh, top_y)
         for name, bc in params.bcs.items():
-            if name in ['top', 'bottom'] and dim == 1:
-                continue
-                
-            if bc.type == 'dirichlet':
-                def boundary(x, name=name):
-                    if name == 'left': return np.isclose(x[0], 0)
-                    if name == 'right': return np.isclose(x[0], 1)
-                    if name == 'bottom': return np.isclose(x[1], 0)
-                    if name == 'top': return np.isclose(x[1], 1)
-                    return np.zeros(x.shape[1], dtype=bool)
-                dofs = fem.locate_dofs_geometrical(V, boundary)
-                bcs.append(fem.dirichletbc(fem.Constant(msh, bc.value), dofs, V))
-            elif bc.type == 'neumann':
-                L += fem.Constant(msh, bc.value) * v * ds
-            elif bc.type == 'robin':
-                a += fem.Constant(msh, bc.h) * u * v * ds
-                L += fem.Constant(msh, bc.h * bc.value) * v * ds
+            if name in BOUNDARY_TAGS:
+                bc.tag = BOUNDARY_TAGS[name]
 
-    # 3. Решение
-    problem = LinearProblem(a, L, bcs=bcs, petsc_options_prefix="solver")
-    uh = problem.solve()
-    
-    # 4. Визуализация
+    # Проверка тегов границ (как было)
+    if facet_tags is not None:
+        existing = set(np.unique(facet_tags.values).tolist())
+        missing = [
+            f"{name} (tag={bc.tag})" for name, bc in params.bcs.items()
+            if not (dim == 1 and name in ('top', 'bottom')) and bc.tag not in existing
+        ]
+        if missing:
+            raise ValueError(
+                "На сетке нет граней с тегами: " + ", ".join(missing)
+                + f". Доступные теги: {sorted(existing)}"
+            )
+
+    # NEW: проверка тегов подобластей, если задан кусочный k
+    if params.k_by_subdomain:
+        if cell_tags is None:
+            raise ValueError(
+                "k_by_subdomain задан, но сетка не содержит cell_tags "
+                "(нужен .msh с физическими группами для подобластей)."
+            )
+        existing_cells = set(np.unique(cell_tags.values).tolist())
+        missing_k = [
+            f"subdomain tag={t}" for t in params.k_by_subdomain
+            if t not in existing_cells
+        ]
+        if missing_k:
+            raise ValueError(
+                "На сетке нет ячеек с тегами: " + ", ".join(missing_k)
+                + f". Доступные теги: {sorted(existing_cells)}"
+            )
+
+    # NEW: кусочный k или константа
+    if params.k_by_subdomain:
+        k = build_k_function(msh, cell_tags, params.k_by_subdomain,
+                             k_default=params.k)
+    else:
+        k = fem.Constant(msh, default_scalar_type(params.k))
+
+    f = fem.Constant(msh, default_scalar_type(params.f))
+
+    frames = []
     if method == 'mixed' and dim == 2:
-        u_dg = uh.sub(1).collapse()
-        V_vis = fem.functionspace(msh, ("Lagrange", 1))
-        u_vis = fem.Function(V_vis)
-        u_vis.interpolate(u_dg)
-        return _fenics_to_pyvista(msh, u_vis)
-    return _fenics_to_pyvista(msh, uh)
+        u_vis, uh, msh = solve_mixed(msh, params, facet_tags, k, f)
+    elif method == 'dg':
+        u_vis, uh, msh = solve_dg(msh, params, facet_tags, k, f)
+    else:
+        u_vis, uh, msh = solve_cg(msh, params, facet_tags, k, f, frames=frames)
 
-def _fenics_to_pyvista(msh, u):
-    coords = msh.geometry.x[:, :3].copy()
-    if coords.shape[1] == 1:
-        coords = np.hstack([coords, np.zeros((coords.shape[0], 2))])
-    elif coords.shape[1] == 2:
-        coords = np.hstack([coords, np.zeros((coords.shape[0], 1))])
+    grid = _fenics_to_pyvista(u_vis)
 
-    cells = msh.topology.connectivity(msh.topology.dim, 0).array.reshape(-1, msh.topology.dim + 1)
-    cell_type = pv.CellType.LINE if msh.topology.dim == 1 else pv.CellType.TRIANGLE
-    cells_pv = np.hstack([np.full((len(cells), 1), cells.shape[1]), cells]).flatten()
+    anim = None
+    if len(frames) > 1:
+        times = np.array([t for t, _ in frames])
+        data = np.vstack([a for _, a in frames])
+        anim = (times, data)
 
-    grid = pv.UnstructuredGrid(cells_pv, np.full(len(cells), cell_type), coords)
+    return grid, uh, msh, anim
+
+
+def _fenics_to_pyvista(u):
+    topology, cell_types, geometry = plot.vtk_mesh(u.function_space)
+    grid = pv.UnstructuredGrid(topology, cell_types, geometry)
     grid.point_data["u"] = u.x.array.real
     return grid

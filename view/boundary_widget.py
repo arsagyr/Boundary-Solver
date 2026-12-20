@@ -1,9 +1,16 @@
-from PySide6.QtWidgets import QGroupBox, QVBoxLayout, QComboBox, QDoubleSpinBox, QLabel
+from PySide6.QtWidgets import QGroupBox, QVBoxLayout, QComboBox, QDoubleSpinBox, QLabel, QSpinBox
 
 class BoundaryWidget(QGroupBox):
-    def __init__(self, title):
+    def __init__(self, title, default_tag=1):
         super().__init__(title)
         layout = QVBoxLayout(self)
+        
+        self.tag_spin = QSpinBox()
+        self.tag_spin.setRange(1, 100)
+        self.tag_spin.setValue(default_tag)
+        self.label_tag = QLabel("Tag (Gmsh):")
+        layout.addWidget(self.label_tag)
+        layout.addWidget(self.tag_spin)
         
         self.type_combo = QComboBox()
         self.type_combo.addItems(["Dirichlet", "Neumann", "Robin"])
@@ -34,5 +41,6 @@ class BoundaryWidget(QGroupBox):
         return {
             'type': self.type_combo.currentText().lower(),
             'value': self.value_spin.value(),
-            'h': self.h_spin.value()
+            'h': self.h_spin.value(),
+            'tag': self.tag_spin.value()
         }
