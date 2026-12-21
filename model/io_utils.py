@@ -1,103 +1,90 @@
-import datetime
-import tempfile
 import shutil
+import tempfile
+import time
 from pathlib import Path
-from mpi4py import MPI
-from dolfinx import io, fem
- 
-from model.mesh_utils import dg0_to_p1
- 
- 
-def save_solution(grid, params, dim_str, method):
-    """Сохраняет PyVista сетку в .vtu."""
-    base_dir = Path(__file__).resolve().parent.parent / "results"
-    base_dir.mkdir(parents=True, exist_ok=True)
- 
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    filename = base_dir / f"sol_{dim_str}_{method}_k{params.k}_f{params.f}_{timestamp}.vtu"
- 
-    grid.save(str(filename))
-    return filename
- 
- 
-def _is_mixed(uh):
-    """Смешанное пространство: есть подпространства, но нет единого блока (bs == 1)."""
-    V = uh.function_space
-    return V.num_sub_spaces > 0 and V.dofmap.bs == 1
- 
- 
-def _to_writable(msh, uh):
-    """
-    Приводит функцию к списку полей, которые умеет писать XDMF (Lagrange).
- 
-    Смешанная функция (RT1 x DG0) напрямую не пишется — это и давало SEGV
-    в write_function. Для неё возвращаем:
-      "u" — давление/температура, DG0 -> P1,
-      "q" — поток, RT1 -> векторный P1.
-    Остальные функции возвращаются как есть.
-    """
-    if not _is_mixed(uh):
-        # Обычный DG0 (метод dg) тоже конвертируем в P1
-        if uh.function_space.ufl_element().embedded_superdegree == 0:
-            u_p1 = dg0_to_p1(msh, uh)
-            u_p1.name = "u"
-            return [u_p1]
-        uh.name = getattr(uh, "name", None) or "u"
-        return [uh]
- 
-    fields = []
- 
-    # Скалярная часть: DG0 -> P1
-    u_dg = uh.sub(1).collapse()
-    u_p1 = fem.Function(fem.functionspace(msh, ("Lagrange", 1)))
-    u_p1.interpolate(u_dg)
-    u_p1.name = "u"
-    fields.append(u_p1)
- 
-    # Поток: RT1 -> векторный P1 (необязательно, не должен ломать сохранение u)
-    try:
-        q_rt = uh.sub(0).collapse()
-        gdim = msh.geometry.dim
-        q_p1 = fem.Function(fem.functionspace(msh, ("Lagrange", 1, (gdim,))))
-        q_p1.interpolate(q_rt)
-        q_p1.name = "q"
-        fields.append(q_p1)
-    except Exception as e:
-        print(f"Warning: не удалось записать поток q: {e}")
- 
-    return fields
- 
- 
-def save_solution_to_temp(msh, uh):
-    """Сохраняет решение во временный XDMF файл."""
-    temp_file = tempfile.NamedTemporaryFile(suffix=".xdmf", delete=False)
-    temp_path = temp_file.name
-    temp_file.close()
- 
-    fields = _to_writable(msh, uh)
- 
-    with io.XDMFFile(MPI.COMM_WORLD, temp_path, "w") as file:
-        file.write_mesh(msh)
-        for field in fields:
-            file.write_function(field)
- 
-    return temp_path
- 
- 
-def move_temp_to_results(temp_path, params, dim_str, method):
-    """Перемещает временный XDMF в папку results с красивым именем."""
-    base_dir = Path(__file__).resolve().parent.parent / "results"
-    base_dir.mkdir(parents=True, exist_ok=True)
- 
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    final_path = base_dir / f"sol_{dim_str}_{method}_k{params.k}_f{params.f}_{timestamp}.xdmf"
- 
-    shutil.move(temp_path, str(final_path))
-    # Перемещаем .h5
-    temp_h5 = Path(temp_path).with_suffix(".h5")
-    if temp_h5.exists():
-        final_h5 = final_path.with_suffix(".h5")
-        shutil.move(str(temp_h5), str(final_h5))
- 
-    return final_path
- 
+
+from model.config import ProblemConfig
+from model.methods.base_class import SolveResult
+
+RESULTS_DIR = Path("results")
+RESULTS_DIR.mkdir(exist_ok=True)
+
+
+def _stamp(config: ProblemConfig) -> str:
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    return f"sol_{config.dim}D_{config.method}_{ts}"
+
+
+def _write_xdmf_file(path: Path, result: SolveResult, method: str) -> None:
+    from mpi4py import MPI
+    from dolfinx.io import XDMFFile
+
+    msh = result.mesh_data.msh
+    with XDMFFile(MPI.COMM_WORLD, str(path), "w") as f:
+        f.write_mesh(msh)
+        if method == "mixed":
+            u_out = result.u_vis_fn
+            u_out.name = "u"
+            f.write_function(u_out)
+
+            if result.q_vis is not None:
+                q_out = result.q_vis
+                q_out.name = "q"
+                f.write_function(q_out)
+        elif method == "dg":
+            u_out = result.u_vis_fn if result.u_vis_fn is not None else result.uh
+            u_out.name = "u"
+            f.write_function(u_out)
+        else:
+            uh = result.uh
+            uh.name = "u"
+            f.write_function(uh)
+
+
+def save_vtu(result: SolveResult, config: ProblemConfig) -> Path:
+    path = RESULTS_DIR / f"{_stamp(config)}.vtu"
+    g = result.grid.copy(deep=True)
+    if result.q_vis is not None and "q" not in g.point_data:
+        gdim = result.mesh_data.dim if result.mesh_data is not None else config.dim
+        g.point_data["q"] = result.q_vis.x.array.reshape(-1, gdim)
+    g.save(str(path))
+    return path
+
+
+def save_xdmf(result: SolveResult, config: ProblemConfig) -> Path:
+    path = RESULTS_DIR / f"{_stamp(config)}.xdmf"
+    _write_xdmf_file(path, result, config.method)
+    return path
+
+
+def save_solution(result: SolveResult, config: ProblemConfig, fmt: str = "vtu") -> Path:
+    if fmt == "vtu":
+        return save_vtu(result, config)
+    return save_xdmf(result, config)
+
+
+def save_solution_to_temp(result: SolveResult, method: str = "cg") -> str:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="boundary_solver_"))
+    tmp_xdmf = tmp_dir / "temp.xdmf"
+    _write_xdmf_file(tmp_xdmf, result, method)
+    return str(tmp_xdmf)
+
+
+def move_temp_to_results(temp_path: str, config: ProblemConfig) -> Path:
+    src_xdmf = Path(temp_path)
+    src_h5 = src_xdmf.with_suffix(".h5")
+
+    stem = _stamp(config)
+    dst_xdmf = RESULTS_DIR / f"{stem}.xdmf"
+    dst_h5 = RESULTS_DIR / f"{stem}.h5"
+
+    if src_h5.exists():
+        shutil.move(str(src_h5), str(dst_h5))
+        xml_text = src_xdmf.read_text(encoding="utf-8")
+        xml_text = xml_text.replace(src_h5.name, dst_h5.name)
+        dst_xdmf.write_text(xml_text, encoding="utf-8")
+        src_xdmf.unlink(missing_ok=True)
+    else:
+        shutil.move(str(src_xdmf), str(dst_xdmf))
+
+    return dst_xdmf

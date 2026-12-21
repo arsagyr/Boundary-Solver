@@ -1,142 +1,145 @@
-from dolfinx import fem, default_scalar_type, mesh
-from dolfinx.fem.petsc import LinearProblem
+from typing import Optional, Tuple
+
+import numpy as np
 import ufl
 from basix.ufl import element, mixed_element
-import numpy as np
- 
-from model.mesh_utils import dg0_to_p1
- 
- 
+from dolfinx import default_scalar_type, fem
+from dolfinx.fem.petsc import LinearProblem
+
+from model.config import BoundaryCondition
+from model.mesh_utils import BOUNDARY_TAGS, dg0_to_p1
+from model.methods.base_class import BaseBoundarySolver
+
+
 def _flux_lift(msh, V_flux_sub, facets, g_value, facet_tags, tag):
-    """
-    Строит функцию в RT1, у которой на заданных гранях q·n = g (g — константа).
- 
-    Для RT1 на каждой грани ровно один DOF, а нормальная компонента на грани
-    зависит только от него. Поэтому значение DOF = b / d, где
-        b = ∫ g (r·n) ds,   d = ∫ (r·n)(r·n) ds   (диагональ матрицы).
-    Это даёт верный знак/ориентацию без ручной работы с нормалями.
-    Реализация рассчитана на последовательный запуск (serial).
-    """
     n = ufl.FacetNormal(msh)
     ds = ufl.Measure("ds", domain=msh, subdomain_data=facet_tags)
     ds_bc = ds(tag) if facet_tags is not None else ds
- 
-    q_ = ufl.TrialFunction(V_flux_sub)
+
     r_ = ufl.TestFunction(V_flux_sub)
     g = fem.Constant(msh, default_scalar_type(g_value))
- 
-    b_form = fem.form(g * ufl.dot(r_, n) * ds_bc)
-    m_form = fem.form(ufl.dot(q_, n) * ufl.dot(r_, n) * ds_bc)
- 
-    b = fem.assemble_vector(b_form).array
-    d = fem.assemble_matrix(m_form).to_scipy().diagonal()
- 
+
+    b = fem.assemble_vector(fem.form(g * ufl.dot(r_, n) * ds_bc))
+    d = fem.assemble_vector(fem.form(ufl.dot(r_, n) ** 2 * ds_bc))
+    b.scatter_reverse(fem.InsertMode.ADD)
+    d.scatter_reverse(fem.InsertMode.ADD)
+
     g_func = fem.Function(V_flux_sub)
     fdim = msh.topology.dim - 1
     dofs = fem.locate_dofs_topological(V_flux_sub, fdim, facets)
-    g_func.x.array[dofs] = b[dofs] / d[dofs]
+
+    num_owned = V_flux_sub.dofmap.index_map.size_local
+    owned_dofs = dofs[dofs < num_owned]
+
+    g_func.x.array[owned_dofs] = b.array[owned_dofs] / d.array[owned_dofs]
+    g_func.x.scatter_forward()
     return g_func
- 
- 
-def solve_mixed(msh, params, facet_tags, k, f):
-    """
-    Смешанный метод (RT1 x DG0): q = k grad(u), div q = -f.
- 
-    Соответствие граничных условий в смешанной постановке:
-      - Дирихле (u = g)            -> естественное: ∫ g (r·n) ds в правой части
-      - Нейман  (q·n = g)          -> существенное: DirichletBC на RT1
-      - Робин (-k du/dn = h(u-u∞)) -> естественное: u = u∞ - (q·n)/h на границе
-    """
-    cell_type = msh.basix_cell()
-    tdim = msh.topology.dim
-    fdim = tdim - 1
- 
-    # 1. Смешанное пространство
-    V_flux = element("RT", cell_type, 1, dtype=default_scalar_type)
-    V_pressure = element("DG", cell_type, 0, dtype=default_scalar_type)
-    W = fem.functionspace(msh, mixed_element([V_flux, V_pressure]))
-    V_flux_sub, _ = W.sub(0).collapse()
- 
-    (q, u) = ufl.TrialFunctions(W)
-    (r, v) = ufl.TestFunctions(W)
- 
-    # 2. Параметры
-    # --- Было:
-    # kinv = fem.Constant(msh, default_scalar_type(1.0 / params.k))
-    # --- Стало:
-    # k передаётся уже как Function (DG0) из solver.py либо строится здесь
-    if isinstance(k, (int, float)):
-        # обратная совместимость: скаляр
-        k_func = fem.Constant(msh, default_scalar_type(k))
-    else:
-        k_func = k  # fem.Function в DG0
 
-    kinv = 1.0 / k_func
-    f_val = fem.Constant(msh, default_scalar_type(params.f))
-    n = ufl.FacetNormal(msh)
 
-    # 3. Базовая форма
-    a = ufl.inner(kinv * q, r) * ufl.dx \
-        + ufl.div(r) * u * ufl.dx \
-        + ufl.div(q) * v * ufl.dx
-    L = - f_val * v * ufl.dx
- 
-
- 
-    # Связность нужна до locate_dofs_topological
-    msh.topology.create_connectivity(fdim, tdim)
- 
-    ds = ufl.Measure("ds", domain=msh, subdomain_data=facet_tags)
- 
-    # 4. Граничные условия
-    bcs = []
-    for name, bc in params.bcs.items():
-        ds_bc = ds(bc.tag) if facet_tags is not None else ds
- 
-        if bc.type == 'dirichlet':
-            # u = g  -> естественное условие
-            g = fem.Constant(msh, default_scalar_type(bc.value))
-            L += g * ufl.dot(r, n) * ds_bc
- 
-        elif bc.type == 'neumann':
-            # q·n = g -> существенное условие на RT1
-            if facet_tags is not None:
-                facets = facet_tags.find(bc.tag)
-            else:
-                facets = mesh.exterior_facet_indices(msh.topology)
- 
-            if abs(bc.value) < 1e-12:
-                g_func = fem.Function(V_flux_sub)  # нули
-            else:
-                g_func = _flux_lift(msh, V_flux_sub, facets, bc.value,
-                                    facet_tags, bc.tag)
- 
-            # Пара DOF: (индексы в W.sub(0), индексы в V_flux_sub)
-            dofs = fem.locate_dofs_topological((W.sub(0), V_flux_sub), fdim, facets)
-            bcs.append(fem.dirichletbc(g_func, dofs, W.sub(0)))
- 
-        elif bc.type == 'robin':
-            # -k du/dn = h (u - u_inf), q = k grad u  =>  u = u_inf - (q·n)/h
-            h = fem.Constant(msh, default_scalar_type(bc.h))
-            u_inf = fem.Constant(msh, default_scalar_type(bc.value))
-            a += (1.0 / h) * ufl.dot(q, n) * ufl.dot(r, n) * ds_bc
-            L += u_inf * ufl.dot(r, n) * ds_bc
- 
-    # 5. Решение (прямой решатель для седловой системы)
+def _to_p1_vec(msh, q_func):
+    V = fem.functionspace(msh, ("Lagrange", 1, (msh.topology.dim,)))
+    q = fem.Function(V)
+    u = ufl.TrialFunction(V)
+    v = ufl.TestFunction(V)
+    a = ufl.inner(u, v) * ufl.dx
+    L = ufl.inner(q_func, v) * ufl.dx
     problem = LinearProblem(
-        a, L, bcs=bcs,
-        petsc_options={
-            "ksp_type": "preonly",
-            "pc_type": "lu",
-            "pc_factor_mat_solver_type": "mumps",
-        },
-        petsc_options_prefix="mixed_",
+        a,
+        L,
+        petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+        petsc_options_prefix="proj_q_",
     )
-    uh = problem.solve()
- 
-    # 6. Скалярная часть для визуализации
-    u_dg = uh.sub(1).collapse()
-    u_vis = dg0_to_p1(msh, u_dg)
- 
-    return u_vis, uh, msh
- 
+    q.x.array[:] = problem.solve().x.array
+    q.x.array[:] *= -1.0
+    q.x.scatter_forward()
+    return q
+
+
+class MixedSolver(BaseBoundarySolver):
+    """Смешанный метод конечных элементов (RT1 × DG0)."""
+
+    method_name = "mixed"
+
+    def create_function_space(self):
+        cell_type = self.msh.basix_cell()
+        V_flux = element("RT", cell_type, 1, dtype=default_scalar_type)
+        V_pressure = element("DG", cell_type, 0, dtype=default_scalar_type)
+        return fem.functionspace(self.msh, mixed_element([V_flux, V_pressure]))
+
+    def assemble_forms(
+        self, W
+    ) -> Tuple[ufl.Form, ufl.Form, list, Optional[ufl.Form]]:
+        tdim = self.msh.topology.dim
+        fdim = tdim - 1
+
+        V_flux_sub, _ = W.sub(0).collapse()
+        V_pressure_sub, _ = W.sub(1).collapse()
+
+        (q, u) = ufl.TrialFunctions(W)
+        (r, v) = ufl.TestFunctions(W)
+
+        kinv = 1.0 / self.k_func
+        n = ufl.FacetNormal(self.msh)
+
+        a = (
+            ufl.inner(kinv * q, r) * ufl.dx
+            + ufl.div(r) * u * ufl.dx
+            + ufl.div(q) * v * ufl.dx
+        )
+        if self.r_func is not None:
+            a -= self.r_func * u * v * ufl.dx
+
+        L = -self.f_func * v * ufl.dx
+
+        ds = ufl.Measure("ds", domain=self.msh, subdomain_data=self.facet_tags)
+
+        effective_bcs = dict(self.config.bcs)
+        if self.config.dim == 1 and self.config.mesh_file is None:
+            for side in ("top", "bottom"):
+                effective_bcs[side] = BoundaryCondition(
+                    type="neumann", value=0.0, tag=BOUNDARY_TAGS[side]
+                )
+
+        bcs = []
+        has_neumann = False
+        for name, bc in effective_bcs.items():
+            ds_bc = ds(bc.tag)
+
+            if bc.type == "dirichlet":
+                g = fem.Constant(self.msh, default_scalar_type(bc.value))
+                L += g * ufl.dot(r, n) * ds_bc
+
+            elif bc.type == "neumann":
+                has_neumann = True
+                facets = self.facet_tags.find(bc.tag)
+                if abs(bc.value) < 1e-12:
+                    g_func = fem.Function(V_flux_sub)
+                else:
+                    g_func = _flux_lift(
+                        self.msh, V_flux_sub, facets, bc.value, self.facet_tags, bc.tag
+                    )
+                dofs = fem.locate_dofs_topological((W.sub(0), V_flux_sub), fdim, facets)
+                bcs.append(fem.dirichletbc(g_func, dofs, W.sub(0)))
+
+            elif bc.type == "robin":
+                h = fem.Constant(self.msh, default_scalar_type(bc.h))
+                u_inf = fem.Constant(self.msh, default_scalar_type(bc.value))
+                a += (1.0 / h) * ufl.dot(q, n) * ufl.dot(r, n) * ds_bc
+                L += u_inf * ufl.dot(r, n) * ds_bc
+
+        is_pure_diffusion = (
+            self.config.equation_type != "reaction" or abs(self.config.r) < 1e-14
+        )
+        if not has_neumann and is_pure_diffusion and self.config.pin_pressure:
+            cells = np.array([0], dtype=np.int32)
+            dofs_p = fem.locate_dofs_topological((W.sub(1), V_pressure_sub), tdim, cells)
+            bcs.append(fem.dirichletbc(fem.Function(V_pressure_sub), dofs_p, W.sub(1)))
+
+        return a, L, bcs, None
+
+    def postprocess(self, uh) -> Tuple[fem.Function, Optional[fem.Function]]:
+        u_dg = uh.sub(1).collapse()
+        q_rt = uh.sub(0).collapse()
+        u_vis = dg0_to_p1(self.msh, u_dg)
+        q_vis = _to_p1_vec(self.msh, q_rt)
+        return u_vis, q_vis

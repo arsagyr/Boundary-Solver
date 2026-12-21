@@ -1,60 +1,92 @@
 import multiprocessing
-from PySide6.QtCore import QObject, QTimer, Signal
-from model.problem import ProblemParams, BoundaryCondition
-from model.solver import solve_fenics
-from model.io_utils import save_solution, save_solution_to_temp, move_temp_to_results
-from view.main_window import MainWindow
+import queue
 import shutil
+import time
+import traceback
 from pathlib import Path
 
+from PySide6.QtCore import QObject, QTimer
 
-def solver_process(params: ProblemParams, queue: multiprocessing.Queue):
+from model.config import (
+    BoundaryCondition,
+    PiecewiseCoefficient,
+    ProblemConfig,
+    SolverConfig,
+    TimeConfig,
+)
+from view.main_window import MainWindow
+
+
+def solver_process(config: ProblemConfig, out_queue: multiprocessing.Queue):
     try:
-        grid, uh, msh, anim = solve_fenics(params)
+        from model.io_utils import save_solution_to_temp
+        from model.solver import solve_problem
 
-        # Всегда сохраняем временный XDMF (для возможности сохранения в XDMF позже)
-        temp_xdmf = save_solution_to_temp(msh, uh)
+        result = solve_problem(config)
+        temp_xdmf = save_solution_to_temp(result, method=config.method)
 
-        queue.put(("success", (grid, temp_xdmf, anim)))
+        if result.q_vis is not None and result.grid is not None:
+            gdim = result.mesh_data.dim if result.mesh_data is not None else config.dim
+            result.grid.point_data["q"] = result.q_vis.x.array.reshape(-1, gdim)
+
+        result.uh = None
+        result.q_vis = None
+        result.u_vis_fn = None
+        result.mesh_data = None
+
+        out_queue.put(("success", (result, str(temp_xdmf) if temp_xdmf else None)))
     except Exception as e:
-        queue.put(("error", str(e)))
+        out_queue.put(("error", f"{e}\n\n{traceback.format_exc()}"))
 
 
 class AppController(QObject):
     def __init__(self, view: MainWindow):
         super().__init__()
         self.view = view
-        self.last_grid = None
-        self.last_params = None
+        self.last_result = None
+        self.last_config = None
         self.last_temp_xdmf = None
+        self._xdmf_saved_once = False
 
+        self._mp_ctx = multiprocessing.get_context("spawn")
         self.process = None
         self.result_queue = None
-        self.poll_timer = QTimer()
+
+        self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self.check_process_result)
 
         self.view.solve_requested.connect(self.on_solve)
         self.view.save_requested.connect(self.on_save)
 
+    def cleanup_process(self):
+        self.poll_timer.stop()
+        if self.process is not None:
+            if self.process.is_alive():
+                self.process.terminate()
+            self.process.join(timeout=2.0)
+            self.process = None
+        if self.result_queue is not None:
+            self.result_queue.close()
+            self.result_queue = None
+
+    def _reset_solve_button(self):
+        self.view.btn_solve.setEnabled(True)
+        self.view.btn_solve.setText("Решить")
+
     def on_solve(self):
-        # Сбор bcs
-        bcs = {}
-        for name, data in self.view.current_bcs.items():
-            bcs[name] = BoundaryCondition(
-                type=data['type'], value=data['value'], h=data['h'], tag=data['tag']
+        if self.process is not None and self.process.is_alive():
+            return
+
+        bcs = {
+            name: BoundaryCondition(
+                type=d["type"], value=d["value"], h=d["h"], tag=d["tag"]
             )
+            for name, d in self.view.current_bcs.items()
+        }
 
-        is_1d = (self.view.dim_combo.currentIndex() == 1)
-        method_idx = self.view.method_combo.currentIndex()
-        if method_idx == 1:
-            method = 'dg'
-        elif method_idx == 2:
-            method = 'mixed'
-        else:
-            method = 'cg'
-
-        eq_type = 'reaction' if self.view.eq_type_combo.currentIndex() == 1 else 'diffusion'
-        is_transient = self.view.transient_check.isChecked()
+        method = {0: "cg", 1: "dg", 2: "mixed"}[self.view.method_combo.currentIndex()]
+        is_1d = self.view.dim_combo.currentIndex() == 1
+        eq_type = "reaction" if self.view.eq_type_combo.currentIndex() == 1 else "diffusion"
 
         mesh_path = None
         if self.view.radio_file.isChecked():
@@ -63,101 +95,127 @@ class AppController(QObject):
                 self.view.show_error("Выбран режим '.msh', но файл не указан!")
                 return
 
-        # --- Подобласти (кусочный k) ---
         try:
             k_by_subdomain = self.view.get_subdomains()
         except ValueError as e:
             self.view.show_error(str(e))
             return
 
-        # Кусочный k имеет смысл только для сетки из .msh (со cell_tags)
         if k_by_subdomain and mesh_path is None:
-            self.view.show_error(
-                "Заданы подобласти (k), но выбрана стандартная сетка. "
-                "Кусочный k требует .msh с тегами подобластей."
-            )
+            self.view.show_error("Кусочный k требует .msh с тегами подобластей.")
             return
 
-        params = ProblemParams(
-            dim=1 if is_1d else 2, method=method,
-            k=self.view.k_input.value(),
+        k_coef = PiecewiseCoefficient(
+            by_subdomain=k_by_subdomain, default=self.view.k_input.value()
+        )
+
+        is_transient = self.view.transient_check.isChecked()
+        time_cfg = TimeConfig(
+            is_transient=is_transient,
+            c=self.view.c_input.value(),
+            dt=self.view.dt_input.value(),
+            T=self.view.T_input.value(),
+        )
+
+        solver_cfg = SolverConfig(
+            mat_solver="mumps" if method == "mixed" else "petsc",
+            icntl_24=1 if method == "mixed" else 0,
+            icntl_14=80 if method == "mixed" else 0,
+        )
+
+        config = ProblemConfig(
+            dim=1 if is_1d else 2,
+            method=method,
+            k=k_coef,
             f=self.view.f_input.value(),
             r=self.view.r_input.value(),
             equation_type=eq_type,
             bcs=bcs,
             mesh_file=mesh_path,
-            k_by_subdomain=k_by_subdomain,
-            is_transient=is_transient,
-            c=self.view.c_input.value(),
-            dt=self.view.dt_input.value(),
-            T=self.view.T_input.value()
+            time=time_cfg,
+            solver=solver_cfg,
         )
-        self.last_params = params
+        self.last_config = config
+        self._xdmf_saved_once = False
 
+        self.cleanup_process()
         self.view.set_solving_state()
 
-        self.result_queue = multiprocessing.Queue()
-        self.process = multiprocessing.Process(
-            target=solver_process, args=(params, self.result_queue)
+        self.result_queue = self._mp_ctx.Queue()
+        self.process = self._mp_ctx.Process(
+            target=solver_process, args=(config, self.result_queue), daemon=True
         )
         self.process.start()
         self.poll_timer.start(100)
 
     def check_process_result(self):
-        if self.result_queue is not None and not self.result_queue.empty():
-            status, data = self.result_queue.get()
+        if self.result_queue is None:
             self.poll_timer.stop()
-            if self.process is not None:
-                self.process.join()
-                self.process = None
-
-            if status == "success":
-                grid, temp_xdmf, anim = data
-                self.last_grid = grid
-                self.last_temp_xdmf = temp_xdmf
-                times, frames = anim if anim else (None, None)
-                self.view.set_animation(times, frames)
-                self.view.display_grid(grid)
-            else:
-                self.view.show_error(data)
-                self.view.btn_solve.setEnabled(True)
-                self.view.btn_solve.setText("Решить")
             return
-
-        # Процесс завершился, а результата нет (SEGV, kill и т.п.)
-        if self.process is not None and not self.process.is_alive():
-            if self.result_queue is not None and not self.result_queue.empty():
-                return  # результат успел прийти, обработаем на следующем тике
-            self.poll_timer.stop()
-            code = self.process.exitcode
-            self.process.join()
-            self.process = None
-            self.view.show_error(f"Процесс решателя аварийно завершился (код {code}).")
-
-    def on_save(self):
-        if self.last_grid is None or self.last_params is None:
-            return
-
-        dim_str = "1D" if self.last_params.dim == 1 else "2D"
-        method_str = self.last_params.method
-
-        # Определяем формат по выбранному пункту в комбобоксе
-        fmt = "vtu" if self.view.save_format_combo.currentIndex() == 0 else "xdmf"
 
         try:
-            if fmt == "vtu":
-                saved_path = save_solution(self.last_grid, self.last_params, dim_str, method_str)
-                print(f"VTU сохранен: {saved_path}")
+            status, data = self.result_queue.get_nowait()
+        except queue.Empty:
+            if self.process is not None and not self.process.is_alive():
+                code = self.process.exitcode
+                self.cleanup_process()
+                self._reset_solve_button()
+                self.view.show_error(f"Процесс решателя аварийно завершился (код {code}).")
+            return
 
-            elif fmt == "xdmf":
-                if self.last_temp_xdmf:
-                    saved_path = move_temp_to_results(
-                        self.last_temp_xdmf, self.last_params, dim_str, method_str
-                    )
-                    print(f"XDMF сохранен: {saved_path}")
-                    self.last_temp_xdmf = None
+        self.cleanup_process()
+        self._reset_solve_button()
+
+        if status == "success":
+            result, temp_xdmf = data
+            self.last_result = result
+            self.last_temp_xdmf = temp_xdmf
+            times, frames = result.anim if result.anim else (None, None)
+            self.view.set_animation(times, frames)
+            self.view.display_grid(result.grid)
+        else:
+            self.view.show_error(data)
+
+    def on_save(self):
+        if self.last_result is None or self.last_config is None:
+            return
+
+        fmt = "vtu" if self.view.save_format_combo.currentIndex() == 0 else "xdmf"
+        try:
+            if fmt == "xdmf":
+                if not self.last_temp_xdmf or not Path(self.last_temp_xdmf).exists():
+                    self.view.show_error("Нет временных данных для сохранения в XDMF.")
+                    return
+
+                from model.io_utils import move_temp_to_results
+
+                if not self._xdmf_saved_once:
+                    saved = move_temp_to_results(self.last_temp_xdmf, self.last_config)
+                    self.last_temp_xdmf = str(saved)
+                    self._xdmf_saved_once = True
                 else:
-                    self.view.show_error("Нет данных для сохранения в XDMF.")
+                    src_xdmf = Path(self.last_temp_xdmf)
+                    src_h5 = src_xdmf.with_suffix(".h5")
+                    dst_xdmf = src_xdmf.with_name(f"{src_xdmf.stem}_copy{src_xdmf.suffix}")
+                    dst_h5 = dst_xdmf.with_suffix(".h5")
 
+                    if src_h5.exists():
+                        shutil.copy2(src_h5, dst_h5)
+                        xml_text = src_xdmf.read_text(encoding="utf-8")
+                        dst_xdmf.write_text(
+                            xml_text.replace(src_h5.name, dst_h5.name),
+                            encoding="utf-8",
+                        )
+                    else:
+                        shutil.copy2(src_xdmf, dst_xdmf)
+                    saved = dst_xdmf
+            else:
+                results_dir = Path("results")
+                results_dir.mkdir(exist_ok=True)
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                saved = results_dir / f"sol_{self.last_config.dim}D_{self.last_config.method}_{ts}.vtu"
+                self.last_result.grid.save(str(saved))
+
+            print(f"Сохранено: {saved}")
         except Exception as e:
-            self.view.show_error(f"Ошибка сохранения: {str(e)}")
+            self.view.show_error(f"Ошибка сохранения: {e}")
