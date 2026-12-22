@@ -1,4 +1,3 @@
-````markdown
 # Инструкция по выполнению задач 1.2 – 1.5
 
 Проект **Boundary-Solver** (PySide6 + FEniCSx + PyVista, MVC).
@@ -500,4 +499,3 @@ a = T_int * (u('+') - u('-')) * (v('+') - v('-')) * ufl.dS
 | `TypeError` в UFL (`1.0 / Constant`) | `mixed_method.py` не пропатчен | `kinv = 1.0 / k_func` |
 | Процесс падает с SEGV | MUMPS на большой сетке | увеличить `lc` в Gmsh-скрипте |
 | Нестационар не запускается с Mixed/DG0 | поддерживается только CG1 | выбрать «Классический (CG1)» |
-````
